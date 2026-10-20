@@ -456,6 +456,102 @@ def store_wind_forecast_history(wind_map: dict, issued_at: datetime) -> int:
     )
     return total
 
+# Open-Meteo API model name → wind_forecast_history.source label
+_OM_MODEL_LABELS = {
+    "ecmwf_ifs":            "om-ecmwf_ifs",
+    "gfs_seamless":         "om-gfs",
+    "icon_seamless":        "om-icon",
+    "meteofrance_seamless": "om-meteofrance",
+}
+
+def store_model_wind_history(issued_at: datetime) -> dict[str, int]:
+    """
+    Insert the next 48 h of per-model Open-Meteo wind forecasts into
+    wind_forecast_history, one source label per model (see _OM_MODEL_LABELS).
+
+    One request for all models; with several models the hourly keys are
+    suffixed with the model name (e.g. wind_speed_10m_gfs_seamless).
+    issued_at is the fetch time, same as store_wind_forecast_history.
+    Retries once on HTTP 429 / 5xx (wait ≤ 20 s), then gives up.
+    Returns rows attempted per label.
+    """
+    log.info("Fetching Open-Meteo per-model wind forecast…")
+    url = "https://api.open-meteo.com/v1/forecast"
+    params = {
+        "latitude":        LAT_PT,
+        "longitude":       LON_PT,
+        "hourly":          "wind_speed_10m,wind_direction_10m,wind_gusts_10m",
+        "wind_speed_unit": "kmh",
+        "forecast_days":   3,
+        "timezone":        "UTC",
+        "models":          ",".join(_OM_MODEL_LABELS),
+    }
+
+    resp = requests.get(url, params=params, timeout=30)
+    if resp.status_code == 429 or resp.status_code >= 500:
+        ra = resp.headers.get("Retry-After", "")
+        wait = min(int(ra), 20) if ra.isdigit() else 20
+        log.warning(f"  Open-Meteo models → HTTP {resp.status_code}; retrying once in {wait}s")
+        time.sleep(wait)
+        resp = requests.get(url, params=params, timeout=30)
+    if not resp.ok:
+        log.error(f"  Open-Meteo models → HTTP {resp.status_code}; giving up: {resp.text[:300]}")
+        return {}
+
+    hourly = resp.json()["hourly"]
+    times  = hourly["time"]           # "2026-03-31T06:00" — no tz suffix
+    cutoff = issued_at + timedelta(hours=48)
+
+    def _r1(x):
+        return round(float(x), 1) if x is not None else None
+
+    counts = {}
+    for model, label in _OM_MODEL_LABELS.items():
+        speeds = hourly.get(f"wind_speed_10m_{model}")
+        dirs   = hourly.get(f"wind_direction_10m_{model}")
+        gusts  = hourly.get(f"wind_gusts_10m_{model}")
+        if speeds is None:
+            log.warning(f"  Open-Meteo models: no wind_speed_10m_{model} in response; skipping {label}")
+            continue
+        dirs  = dirs  or [None] * len(times)
+        gusts = gusts or [None] * len(times)
+
+        rows = []
+        for t, spd, d, g in zip(times, speeds, dirs, gusts):
+            if spd is None:
+                continue
+            valid_at = datetime.fromisoformat(t).replace(tzinfo=timezone.utc)
+            if valid_at > cutoff:
+                continue
+            lead_h = round((valid_at.timestamp() - issued_at.timestamp()) / 3600, 1)
+            rows.append({
+                "issued_at":      issued_at.isoformat(),
+                "valid_at":       valid_at.isoformat(),
+                "lead_hours":     lead_h,
+                "wind_speed_kmh": _r1(spd),
+                "wind_dir_deg":   _r1(d),
+                "wind_gusts_kmh": _r1(g),
+                "source":         label,
+            })
+
+        total = 0
+        for i in range(0, len(rows), 50):
+            chunk = rows[i:i+50]
+            r = requests.post(
+                f"{SUPABASE_URL}/rest/v1/wind_forecast_history?on_conflict=source,issued_at,valid_at",
+                headers={**sb_headers(), "Prefer": "resolution=ignore-duplicates,return=minimal"},
+                json=chunk,
+                timeout=30,
+            )
+            if not r.ok:
+                log.error(f"  Supabase {r.status_code} on wind_forecast_history ({label}): {r.text[:500]}")
+                break
+            total += len(chunk)
+        counts[label] = total
+
+    log.info("model wind history: " + " ".join(f"{k}={v}" for k, v in counts.items()))
+    return counts
+
 # ─── IPMA wind forecast ──────────────────────────────────────────────────────
 def fetch_and_store_ipma_forecast() -> int:
     """
@@ -846,6 +942,12 @@ def main():
         except Exception as e:
             log.error(f"wind_forecast_history (open-meteo) failed: {e}")
             # Not critical — conditions and tide writes are already complete above
+
+    try:
+        store_model_wind_history(now)
+    except Exception as e:
+        log.error(f"wind_forecast_history (open-meteo models) failed: {e}")
+        # Not critical — never affects exit code or other writes
 
     try:
         fetch_and_store_ipma_forecast()
