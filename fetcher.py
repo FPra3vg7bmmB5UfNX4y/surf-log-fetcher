@@ -8,7 +8,7 @@ upserts to Supabase.
 Data sources:
   - CMEMS GLOBAL_ANALYSISFORECAST_WAV_001_027 (swell1, swell2, wind wave)
   - Open-Meteo forecast API (wind_speed, wind_direction, wind_gusts — no auth needed)
-  - IPMA station 1200535 Cabo Carvoeiro (wind_speed_obs, wind_dir_obs — observed, recent hours only)
+  - IPMA station 1200531 Cabo Carvoeiro (wind_speed_obs, wind_dir_obs — observed, recent hours only)
   - WorldTides API (tide height, phase) — pre-fetched annually into Supabase tides table
 
 Requirements: see requirements.txt
@@ -145,8 +145,9 @@ def fetch_cmems() -> list[dict]:
     return rows
 
 # ─── IPMA station observations ───────────────────────────────────────────────
-# Station 1200535 = Cabo Carvoeiro (nearest coastal station to Peniche, ~10 km N)
-IPMA_STATION_ID = "1200535"
+# Station 1200531 = Cabo Carvoeiro, on the Peniche headland (see IPMA stations.json).
+# Until 30 Dec 2026 this was 1200535, which is Lisboa (Geofísico), about 77 km away.
+IPMA_STATION_ID = "1200531"
 
 # IPMA forecast ddVento string labels → degrees
 IPMA_FORECAST_DIR_DEG: dict[str, float] = {
@@ -174,7 +175,7 @@ IPMA_DIR_DEG: dict[int, float | None] = {
 
 def fetch_ipma_obs() -> dict[str, dict]:
     """
-    Fetch recent IPMA station observations for Cabo Carvoeiro (station 1200535).
+    Fetch recent IPMA station observations for Cabo Carvoeiro (station 1200531).
     Returns dict keyed by UTC ISO timestamp → {wind_speed_obs, wind_dir_obs, wind_gusts_obs}.
     IPMA publishes only the last ~3 observation hours so this only populates
     the most recent rows in the conditions table.
@@ -203,7 +204,7 @@ def fetch_ipma_obs() -> dict[str, dict]:
         dir_code  = station.get("idDireccVento")
 
         obs_map[dt.isoformat()] = {
-            "wind_speed_obs": round(float(speed_raw), 1) if speed_raw is not None else None,
+            "wind_speed_obs": round(float(speed_raw), 1) if speed_raw is not None and float(speed_raw) >= 0 else None,
             "wind_dir_obs":   IPMA_DIR_DEG.get(int(dir_code)) if dir_code is not None else None,
             "wind_gusts_obs": None,  # IPMA hourly obs don't include a gust field
         }
@@ -249,7 +250,7 @@ def _nm(station: dict, key: str, decimals: int = 1):
 
 def fetch_and_store_station_obs() -> int:
     """
-    Fetch IPMA observations.json, keep only station 1200535, convert -99/-99.0
+    Fetch IPMA observations.json, keep only station 1200531, convert -99/-99.0
     to NULL in every field, store raw wind_dir_code and computed wind_dir_deg,
     then upsert into station_observations on (station_id, observed_at).
     Returns number of rows upserted.
@@ -306,7 +307,7 @@ def fetch_and_store_station_obs() -> int:
         })
 
     if not rows:
-        log.info("  station_observations: no data for station 1200535")
+        log.info("  station_observations: no data for station 1200531")
         return 0
 
     total = 0
